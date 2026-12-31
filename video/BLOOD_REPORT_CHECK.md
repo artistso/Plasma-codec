@@ -11,13 +11,14 @@ which I can't access. Its claims were checked against the upstream v0.0.28 sourc
 - `std/copy.blood` declares `service std.Unsafe {}`, and `std/ffi/cfn.blood` says raw
   pointer `from_raw` needs `std.Unsafe`, so raw pointers exist only behind that capability.
 
-## Contradicted or not found in v0.0.28
+## Contradicted or not found in v0.0.28 (after correction)
 - **Install source:** the 0.0.28 README quick start still uses
   `curl -fsSL https://blood-lang.org/install.sh | sh`. The report says blood-lang.org is not
   the official installer. That may be true of a newer snapshot, but it's not true of v0.0.28.
-- **`std.os.args()`:** no `fn args` exists in `std/os.blood` or elsewhere in v0.0.28. The
-  report's `main` pattern depends on it, so it needs to be checked against the version we
-  target.
+- **`std.os.args()`:** correction. My first grep searched for `fn args`, which misses the
+  qualified name. v0.0.28 defines `pub fn std.os.args() -> Vec<str> needs { std.sys.Env }`
+  at `std/os.blood:512`, plus `args_bytes()` and `arg_bytes(i)`. It returns the user's
+  arguments, not the program name, which matches the report.
 - **`unsafe` in std:** the word appears only in comments and identifiers, not as unsafe
   blocks. This supports the report's claim that unsafe blocks aren't used in ordinary code.
 - **`from_raw_parts`:** zero occurrences in std.
