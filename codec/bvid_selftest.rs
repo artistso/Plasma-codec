@@ -212,3 +212,199 @@ fn run_bvid_roundtrip_selftest() -> i32 {
     }
     return 0;
 }
+
+/// Stress-tests `GopRateController` under a tight 2,400-byte total budget
+/// across 4 frames (`gop_len = 1`) so every frame boundary rebalances.
+/// Verifies that:
+///   1. Rate-control pressure actually rises (`skip_deadzone > 0` or `quant_step > 0`).
+///   2. Encoder and decoder `prev_recon` planes stay bit-identical even when
+///      lossy quantization (`quant_step > 0`) and block skipping are active.
+///   3. Stream either stays inside 2,400 bytes or cleanly returns `-1` once capped.
+/// Returns 0 on pass, or a non-zero failure code.
+fn run_bvid_ratecontrol_selftest() -> i32 {
+    const TIGHT_BUDGET_BYTES: u64 = 2400;
+
+    let mut enc_curr_luma: [u8; TEST_PX] = [0; TEST_PX];
+    let mut enc_prev_recon: [u8; TEST_PX] = [0; TEST_PX];
+    let mut enc_saved_prev: [u8; TEST_PX] = [0; TEST_PX];
+    let mut enc_depth: [u8; TEST_PX] = [0; TEST_PX];
+    let mut enc_block_mask: [u8; TEST_MASK_BYTES] = [0; TEST_MASK_BYTES];
+    let mut enc_raw_res: [i16; TEST_PX] = [0; TEST_PX];
+    let mut enc_zz: [u16; TEST_PX] = [0; TEST_PX];
+    let mut enc_low: [u8; TEST_PX] = [0; TEST_PX];
+    let mut enc_high: [u8; TEST_HIGH_BYTES] = [0; TEST_HIGH_BYTES];
+    let mut enc_pal_pkt: [u8; 1537] = [0; 1537];
+    let mut enc_mask_pkt: [u8; 64] = [0; 64];
+    let mut enc_low_pkt: [u8; TEST_PACK_CAP] = [0; TEST_PACK_CAP];
+    let mut enc_high_pkt: [u8; 96] = [0; 96];
+
+    let mut enc_scratch: FrameScratch = FrameScratch {
+        curr_luma: &mut enc_curr_luma,
+        prev_recon: &mut enc_prev_recon,
+        saved_prev: &mut enc_saved_prev,
+        depth_alpha: &mut enc_depth,
+        block_bitmask: &mut enc_block_mask,
+        raw_residuals: &mut enc_raw_res,
+        zz_vals: &mut enc_zz,
+        low_bytes: &mut enc_low,
+        high_bitmask: &mut enc_high,
+        pal_packet: &mut enc_pal_pkt,
+        mask_packed: &mut enc_mask_pkt,
+        low_packed: &mut enc_low_pkt,
+        high_packed: &mut enc_high_pkt,
+    };
+
+    let mut dec_curr_luma: [u8; TEST_PX] = [0; TEST_PX];
+    let mut dec_prev_recon: [u8; TEST_PX] = [0; TEST_PX];
+    let mut dec_saved_prev: [u8; TEST_PX] = [0; TEST_PX];
+    let mut dec_depth: [u8; TEST_PX] = [0; TEST_PX];
+    let mut dec_block_mask: [u8; TEST_MASK_BYTES] = [0; TEST_MASK_BYTES];
+    let mut dec_raw_res: [i16; TEST_PX] = [0; TEST_PX];
+    let mut dec_zz: [u16; TEST_PX] = [0; TEST_PX];
+    let mut dec_low: [u8; TEST_PX] = [0; TEST_PX];
+    let mut dec_high: [u8; TEST_HIGH_BYTES] = [0; TEST_HIGH_BYTES];
+    let mut dec_pal_pkt: [u8; 1537] = [0; 1537];
+    let mut dec_mask_pkt: [u8; 64] = [0; 64];
+    let mut dec_low_pkt: [u8; TEST_PACK_CAP] = [0; TEST_PACK_CAP];
+    let mut dec_high_pkt: [u8; 96] = [0; 96];
+
+    let mut dec_scratch: FrameScratch = FrameScratch {
+        curr_luma: &mut dec_curr_luma,
+        prev_recon: &mut dec_prev_recon,
+        saved_prev: &mut dec_saved_prev,
+        depth_alpha: &mut dec_depth,
+        block_bitmask: &mut dec_block_mask,
+        raw_residuals: &mut dec_raw_res,
+        zz_vals: &mut dec_zz,
+        low_bytes: &mut dec_low,
+        high_bitmask: &mut dec_high,
+        pal_packet: &mut dec_pal_pkt,
+        mask_packed: &mut dec_mask_pkt,
+        low_packed: &mut dec_low_pkt,
+        high_packed: &mut dec_high_pkt,
+    };
+
+    let mut stream: [u8; TEST_STREAM_CAP] = [0; TEST_STREAM_CAP];
+    let file_hdr: BvidFileHeader = BvidFileHeader {
+        magic: BVID_MAGIC,
+        version: BVID_VERSION,
+        flags: 0,
+        width: TEST_W as u32,
+        height: TEST_H as u32,
+        fps_num: 30,
+        fps_den: 1,
+    };
+    if mux_file_header(&file_hdr, &mut stream) != (BVID_FILE_HEADER_SIZE as i64) {
+        return 101;
+    }
+
+    let mut enc: EncoderState = EncoderState {
+        width: TEST_W,
+        height: TEST_H,
+        edge_weight: 2,
+        active_pal: make_zero_palette(),
+        candidate_pal: make_zero_palette(),
+        // gop_len = 1 forces a GOP rebalance after every single frame.
+        rc: init_gop_controller(TIGHT_BUDGET_BYTES, 4, 1, 6, 10),
+    };
+
+    let zero_pal: DualGradientPalette = make_zero_palette();
+    let mut dec: DecoderState = DecoderState {
+        width: TEST_W,
+        height: TEST_H,
+        edge_weight: 2,
+        stream_cursor: BVID_FILE_HEADER_SIZE,
+        fade: PaletteFadeState {
+            from_pal: zero_pal,
+            target_pal: zero_pal,
+            step: 0,
+            duration: 0,
+        },
+        blended_pal: zero_pal,
+    };
+
+    let mut src_rgb: [u8; TEST_RGB_BYTES] = [0; TEST_RGB_BYTES];
+    let mut out_rgb: [u8; TEST_RGB_BYTES] = [0; TEST_RGB_BYTES];
+    let mut write_pos: usize = BVID_FILE_HEADER_SIZE;
+    let mut saw_pressure_step: bool = false;
+    let mut hit_budget_cap: bool = false;
+
+    let mut frame: usize = 0;
+    while frame < 4 {
+        fill_synthetic_rgb_frame(frame, &mut src_rgb);
+        let pkt_len: i64 = encode_frame_step(
+            &mut enc,
+            frame as u32,
+            frame == 0,
+            2,
+            &src_rgb,
+            &mut enc_scratch,
+            &mut stream[write_pos..TEST_STREAM_CAP],
+        );
+
+        let params: RateControlParams = next_frame_params(&enc.rc);
+        if params.skip_deadzone > 0 || params.quant_step > 0 {
+            saw_pressure_step = true;
+        }
+
+        if pkt_len < 0 {
+            // Only valid when the budget controller intentionally clamped at cap.
+            if enc.rc.bytes_written < TIGHT_BUDGET_BYTES {
+                return 110 + (frame as i32);
+            }
+            hit_budget_cap = true;
+            break;
+        }
+
+        write_pos += pkt_len as usize;
+        if (write_pos as u64) > TIGHT_BUDGET_BYTES {
+            return 120 + (frame as i32);
+        }
+
+        if !decode_frame_step(
+            &mut dec,
+            &stream[0..write_pos],
+            &mut dec_scratch,
+            &mut out_rgb,
+        ) {
+            return 130 + (frame as i32);
+        }
+
+        // Encoder and decoder reconstructed reference planes must stay identical
+        // even under nonzero `skip_deadzone` and `quant_step`.
+        let mut p: usize = 0;
+        while p < TEST_PX {
+            if dec_scratch.prev_recon[p] != enc_scratch.prev_recon[p] {
+                return 140 + (frame as i32);
+            }
+            p += 1;
+        }
+
+        frame += 1;
+    }
+
+    if !saw_pressure_step {
+        return 150;
+    }
+    if !hit_budget_cap && dec.stream_cursor != write_pos {
+        return 151;
+    }
+    return 0;
+}
+
+/// Executes both self-tests in order:
+///   0 -> both `run_bvid_roundtrip_selftest` and `run_bvid_ratecontrol_selftest` passed
+///   >0 -> exact failure code returned by the first failing test
+fn main() -> i32 {
+    let rt_code: i32 = run_bvid_roundtrip_selftest();
+    if rt_code != 0 {
+        return rt_code;
+    }
+
+    let rc_code: i32 = run_bvid_ratecontrol_selftest();
+    if rc_code != 0 {
+        return rc_code;
+    }
+
+    return 0;
+}
