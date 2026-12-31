@@ -1,232 +1,337 @@
-/// Header written before compressed frame packets.
-/// magic = 0x42564944 ("BVID")
-struct StreamHeader {
-    magic: u32,
-    width: u32,
-    height: u32,
-    frame_count: u32,
-    quant_step: u8, // 0 = bit-exact lossless, >0 = near-lossless step size
-}
+namespace plasma.video
 
-/// Maps signed residual (-255..255) into unsigned 0..510 so small
-/// positive and negative deltas cluster near zero.
-fn zigzag_encode(v: i32) -> u16 {
-    return ((v << 1) ^ (v >> 31)) as u16;
-}
+/// Pure lossless / near-lossless plane codec for raw u8 planes.
+/// Residuals are zigzag-coded in 0..=510. The low 8 bits go into one PackBits
+/// stream and the 9th bit goes into a bitmask stream, so no value wraps.
+/// `quant_step == 0` is bit-exact.
 
-fn zigzag_decode(z: u16) -> i32 {
-    let v: i32 = z as i32;
-    return (v >> 1) ^ -(v & 1);
-}
-
-/// Optional quantizer: quant_step == 0 leaves every bit untouched.
-fn quantize(residual: i32, quant_step: u8) -> i32 {
-    if quant_step == 0 {
-        return residual;
+/// Maps a signed residual to an unsigned zigzag symbol: 0, -1, 1, -2, 2 -> 0, 1, 2, 3, 4.
+pub fn zigzag_encode(v: i32) -> u16 {
+    if v >= 0 {
+        return (v * 2).to_u16()
     }
-    let q: i32 = quant_step as i32;
+    (-v * 2 - 1).to_u16()
+}
+
+/// Inverse of `zigzag_encode`.
+pub fn zigzag_decode(z: u16) -> i32 {
+    let v: i32 = z.to_i32()
+    if v % 2 == 0 {
+        return v / 2
+    }
+    -((v + 1) / 2)
+}
+
+/// Quantizes a residual with symmetric rounding. `step == 0` leaves it unchanged.
+pub fn quantize(residual: i32, step: u8) -> i32 {
+    if step == 0 {
+        return residual
+    }
+    let q: i32 = step.to_i32()
     if residual >= 0 {
-        return (residual + (q >> 1)) / q;
+        return (residual + q / 2) / q
     }
-    return (residual - (q >> 1)) / q;
+    -((-residual + q / 2) / q)
 }
 
-fn dequantize(qres: i32, quant_step: u8) -> i32 {
-    if quant_step == 0 {
-        return qres;
+/// Inverse of `quantize` (up to the rounding error).
+pub fn dequantize(qres: i32, step: u8) -> i32 {
+    if step == 0 {
+        return qres
     }
-    return qres * (quant_step as i32);
+    qres * step.to_i32()
 }
 
-/// PackBits-style byte encoder over a pre-allocated output slice.
-/// Control byte `c`:
-///   0..=127   -> copy next (c + 1) literal bytes
-///   128..=255 -> repeat next 1 byte (257 - c) times
-/// Returns number of bytes written, or -1 if `out_buf` is too small.
-/// Worst case output is src.len() + ceil(src.len() / 128) bytes.
-fn packbits_encode(src: &[u8], out_buf: &mut [u8]) -> i64 {
-    let n: usize = src.len();
-    let mut i: usize = 0;
-    let mut o: usize = 0;
+/// Clamps to the 0..=255 pixel range.
+pub fn clamp_u8(v: i32) -> u8 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    v.to_u8()
+}
 
+/// PackBits encode. Control byte c: 0..=127 copies the next c+1 literal bytes,
+/// and 129..=255 repeats the next byte 257-c times. Worst-case output is
+/// src.len() + ceil(src.len() / 128) bytes.
+pub fn packbits_encode(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let n: u64 = src.len()
+    let i: u64 = 0
     while i < n {
-        // Measure identical run up to 128 bytes
-        let mut run: usize = 1;
-        while (i + run) < n && run < 128 && src[i + run] == src[i] {
-            run += 1;
+        let run: u64 = 1
+        while i + run < n && run < 128 && src[i + run] == src[i] {
+            run = run + 1
         }
-
         if run >= 3 {
-            if o + 2 > out_buf.len() {
-                return -1;
-            }
-            out_buf[o] = (257 - run) as u8;
-            out_buf[o + 1] = src[i];
-            o += 2;
-            i += run;
+            out.push((257 - run).to_u8())
+            out.push(src[i])
+            i = i + run
         } else {
-            // Collect literal span until a run of >=3 starts or 128 bytes hit
-            let lit_start: usize = i;
-            let mut lit_len: usize = 0;
-            while i < n && lit_len < 128 {
-                let mut peek: usize = 1;
-                while (i + peek) < n && peek < 3 && src[i + peek] == src[i] {
-                    peek += 1;
+            let start: u64 = i
+            let lit: u64 = 0
+            while i < n && lit < 128 {
+                let peek: u64 = 1
+                while i + peek < n && peek < 3 && src[i + peek] == src[i] {
+                    peek = peek + 1
                 }
                 if peek == 3 {
-                    break;
+                    break
                 }
-                i += 1;
-                lit_len += 1;
+                i = i + 1
+                lit = lit + 1
             }
-            if o + 1 + lit_len > out_buf.len() {
-                return -1;
+            out.push((lit - 1).to_u8())
+            let k: u64 = 0
+            while k < lit {
+                out.push(src[start + k])
+                k = k + 1
             }
-            out_buf[o] = (lit_len - 1) as u8;
-            o += 1;
-            let mut k: usize = 0;
-            while k < lit_len {
-                out_buf[o + k] = src[lit_start + k];
-                k += 1;
-            }
-            o += lit_len;
         }
     }
-
-    return o as i64;
+    out
 }
 
-fn packbits_decode(src: &[u8], out_buf: &mut [u8]) -> i64 {
-    let mut i: usize = 0;
-    let mut o: usize = 0;
-
-    while i < src.len() {
-        let ctrl: usize = src[i] as usize;
-        i += 1;
-
-        if ctrl <= 127 {
-            let count: usize = ctrl + 1;
-            if i + count > src.len() || o + count > out_buf.len() {
-                return -1;
+/// PackBits decode. Returns None on malformed input or if the output is not
+/// exactly `expected` bytes long.
+pub fn packbits_decode(src: [u8], expected: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let n: u64 = src.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u64 = src[i].to_u64()
+        i = i + 1
+        if c == 128 {
+            return .None
+        }
+        if c < 128 {
+            let count: u64 = c + 1
+            if i + count > n {
+                return .None
             }
-            let mut k: usize = 0;
+            let k: u64 = 0
             while k < count {
-                out_buf[o + k] = src[i + k];
-                k += 1;
+                out.push(src[i + k])
+                k = k + 1
             }
-            i += count;
-            o += count;
+            i = i + count
         } else {
-            let count: usize = 257 - ctrl;
-            if i >= src.len() || o + count > out_buf.len() {
-                return -1;
+            let count: u64 = 257 - c
+            if i >= n {
+                return .None
             }
-            let val: u8 = src[i];
-            i += 1;
-            let mut k: usize = 0;
+            let v: u8 = src[i]
+            i = i + 1
+            let k: u64 = 0
             while k < count {
-                out_buf[o + k] = val;
-                k += 1;
+                out.push(v)
+                k = k + 1
             }
-            o += count;
+        }
+        if out.len() > expected {
+            return .None
         }
     }
-
-    return o as i64;
+    if out.len() != expected {
+        return .None
+    }
+    .Some(out)
 }
 
-/// Encodes one planar frame using temporal prediction (`prev_frame`)
-/// for P-frames or left-pixel prediction for I-frames (`is_keyframe`).
-/// `residual_scratch` must have length >= `curr_frame.len()`.
-/// Updates `recon_frame` in place so encoder and decoder stay drift-free.
-/// `prev_frame` must be the decoder-side reconstruction, not the source frame.
-fn encode_plane(
-    curr_frame: &[u8],
-    prev_frame: &[u8],
-    width: usize,
+/// One encoded plane. `recon` is the decoder-side reconstruction. The caller
+/// must pass it as `prev` for the next frame so encoder and decoder stay in sync.
+pub struct PlanePacket {
+    pub low_packed: Vec<u8>,
+    pub high_packed: Vec<u8>,
+    pub recon: Vec<u8>,
+}
+
+/// Encodes one plane of `width` pixels per row.
+/// Keyframes predict from the left neighbour (128 at column 0).
+/// P-frames predict from `prev`, the previous reconstruction.
+/// Returns None when width is 0, the plane is empty, or the sizes disagree.
+pub fn encode_plane(
+    curr: [u8],
+    prev: [u8],
+    width: u64,
     is_keyframe: bool,
     quant_step: u8,
-    residual_scratch: &mut [u8],
-    recon_frame: &mut [u8],
-    out_packet: &mut [u8],
-) -> i64 {
-    let n: usize = curr_frame.len();
-    let mut idx: usize = 0;
-
-    while idx < n {
-        let pred: i32 = if is_keyframe {
-            if (idx % width) == 0 {
-                128
+) -> Option<PlanePacket> {
+    let n: u64 = curr.len()
+    if width == 0 || n == 0 || n % width != 0 || prev.len() != n {
+        return .None
+    }
+    let recon: Vec<u8> = Vec.new<u8>()
+    let low: Vec<u8> = Vec.new<u8>()
+    let high: Vec<u8> = Vec.new<u8>()
+    let hb: u64 = (n + 7) / 8
+    let h: u64 = 0
+    while h < hb {
+        high.push(0)
+        h = h + 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let pred: i32 = 0
+        if is_keyframe {
+            if i % width == 0 {
+                pred = 128
             } else {
-                recon_frame[idx - 1] as i32
+                pred = recon[i - 1].to_i32()
             }
         } else {
-            prev_frame[idx] as i32
-        };
-
-        let raw_diff: i32 = (curr_frame[idx] as i32) - pred;
-        let qdiff: i32 = quantize(raw_diff, quant_step);
-        let recon_px: i32 = pred + dequantize(qdiff, quant_step);
-
-        // Clamp reconstructed reference pixel to 0..255
-        if recon_px < 0 {
-            recon_frame[idx] = 0;
-        } else if recon_px > 255 {
-            recon_frame[idx] = 255;
-        } else {
-            recon_frame[idx] = recon_px as u8;
+            pred = prev[i].to_i32()
         }
-
-        // Compact byte symbol (exact for |qdiff| <= 127, typical on video planes)
-        let zz: u16 = zigzag_encode(qdiff);
-        residual_scratch[idx] = (zz & 0xFF) as u8;
-        idx += 1;
+        let raw: i32 = curr[i].to_i32() - pred
+        let qd: i32 = quantize(raw, quant_step)
+        let rec: i32 = pred + dequantize(qd, quant_step)
+        recon.push(clamp_u8(rec))
+        let zz: u16 = zigzag_encode(qd)
+        low.push((zz % 256).to_u8())
+        if zz >= 256 {
+            high[i / 8] = high[i / 8] | (1u8 << (i % 8).to_u8())
+        }
+        i = i + 1
     }
-
-    return packbits_encode(residual_scratch, out_packet);
+    .Some(PlanePacket {
+        low_packed: packbits_encode(low.view_of()),
+        high_packed: packbits_encode(high.view_of()),
+        recon: recon,
+    })
 }
 
-/// Decodes one plane packet produced by `encode_plane`.
-fn decode_plane(
-    packet: &[u8],
-    prev_frame: &[u8],
-    width: usize,
+/// Decodes a plane produced by `encode_plane`. `prev` must match the encoder's `prev`.
+pub fn decode_plane(
+    low_packed: [u8],
+    high_packed: [u8],
+    prev: [u8],
+    width: u64,
     is_keyframe: bool,
     quant_step: u8,
-    residual_scratch: &mut [u8],
-    out_frame: &mut [u8],
-) -> bool {
-    let decoded_len: i64 = packbits_decode(packet, residual_scratch);
-    if decoded_len != (out_frame.len() as i64) {
-        return false;
+) -> Option<Vec<u8>> {
+    let n: u64 = prev.len()
+    if width == 0 || n == 0 || n % width != 0 {
+        return .None
     }
+    let hb: u64 = (n + 7) / 8
+    let .Some(low) = packbits_decode(low_packed, n) else { return .None }
+    let .Some(high) = packbits_decode(high_packed, hb) else { return .None }
 
-    let n: usize = out_frame.len();
-    let mut idx: usize = 0;
-    while idx < n {
-        let pred: i32 = if is_keyframe {
-            if (idx % width) == 0 {
-                128
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        let pred: i32 = 0
+        if is_keyframe {
+            if i % width == 0 {
+                pred = 128
             } else {
-                out_frame[idx - 1] as i32
+                pred = out[i - 1].to_i32()
             }
         } else {
-            prev_frame[idx] as i32
-        };
-
-        let zz: u16 = residual_scratch[idx] as u16;
-        let qdiff: i32 = zigzag_decode(zz);
-        let px: i32 = pred + dequantize(qdiff, quant_step);
-
-        if px < 0 {
-            out_frame[idx] = 0;
-        } else if px > 255 {
-            out_frame[idx] = 255;
-        } else {
-            out_frame[idx] = px as u8;
+            pred = prev[i].to_i32()
         }
-        idx += 1;
+        let bit: u8 = (high[i / 8] >> (i % 8).to_u8()) & 1u8
+        let zz: u16 = low[i].to_u16() + bit.to_u16() * 256
+        let qd: i32 = zigzag_decode(zz)
+        out.push(clamp_u8(pred + dequantize(qd, quant_step)))
+        i = i + 1
     }
+    .Some(out)
+}
 
-    return true;
+test "zigzag round-trips every residual in -255..=255" {
+    let v: i32 = -255
+    while v <= 255 {
+        assert zigzag_decode(zigzag_encode(v)) == v
+        v = v + 1
+    }
+}
+
+test "zigzag keeps the full 9-bit range" {
+    assert zigzag_encode(-255) == 509
+    assert zigzag_encode(255) == 510
+    assert zigzag_encode(0) == 0
+}
+
+test "packbits round-trips runs, literals and mixed data" {
+    let src: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 300 {
+        if i < 100 {
+            src.push(7)
+        } else {
+            src.push((i * 37 % 251).to_u8())
+        }
+        i = i + 1
+    }
+    let packed: Vec<u8> = packbits_encode(src.view_of())
+    let .Some(back) = packbits_decode(packed.view_of(), 300) else { assert false }
+    assert back.len() == 300
+    let k: u64 = 0
+    while k < 300 {
+        assert back[k] == src[k]
+        k = k + 1
+    }
+}
+
+test "packbits decode rejects a truncated stream" {
+    let bad: Vec<u8> = Vec.new<u8>()
+    bad.push(5)
+    bad.push(1)
+    assert packbits_decode(bad.view_of(), 6) is .None
+}
+
+test "keyframe plane round-trips bit-exact across 0 -> 255 edges" {
+    let curr: Vec<u8> = Vec.new<u8>()
+    let zeros: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < 16 {
+        if i % 2 == 0 {
+            curr.push(0)
+        } else {
+            curr.push(255)
+        }
+        zeros.push(0)
+        i = i + 1
+    }
+    let .Some(p) = encode_plane(curr.view_of(), zeros.view_of(), 4, true, 0) else { assert false }
+    let .Some(out) = decode_plane(p.low_packed.view_of(), p.high_packed.view_of(), zeros.view_of(), 4, true, 0) else { assert false }
+    let k: u64 = 0
+    while k < 16 {
+        assert out[k] == curr[k]
+        k = k + 1
+    }
+}
+
+test "P-frame chain stays in sync with the encoder reconstruction" {
+    let w: u64 = 8
+    let n: u64 = 64
+    let zeros: Vec<u8> = Vec.new<u8>()
+    let frame0: Vec<u8> = Vec.new<u8>()
+    let frame1: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < n {
+        zeros.push(0)
+        frame0.push((i * 3 % 256).to_u8())
+        frame1.push((255 - i * 3 % 256).to_u8())
+        i = i + 1
+    }
+    let .Some(p0) = encode_plane(frame0.view_of(), zeros.view_of(), w, true, 0) else { assert false }
+    let .Some(p1) = encode_plane(frame1.view_of(), p0.recon.view_of(), w, false, 0) else { assert false }
+    let .Some(d1) = decode_plane(p1.low_packed.view_of(), p1.high_packed.view_of(), p0.recon.view_of(), w, false, 0) else { assert false }
+    let k: u64 = 0
+    while k < n {
+        assert d1[k] == p1.recon[k]
+        assert d1[k] == frame1[k]
+        k = k + 1
+    }
+}
+
+test "encode_plane rejects zero width and mismatched sizes" {
+    let one: Vec<u8> = Vec.new<u8>()
+    one.push(1)
+    assert encode_plane(one.view_of(), one.view_of(), 0, true, 0) is .None
+    assert encode_plane(one.view_of(), one.view_of(), 3, true, 0) is .None
 }
