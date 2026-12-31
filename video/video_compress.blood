@@ -1,5 +1,3 @@
-module video_compress;
-
 /// Header written before compressed frame packets.
 /// magic = 0x42564944 ("BVID")
 struct StreamHeader {
